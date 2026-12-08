@@ -44,7 +44,7 @@
     border:1px solid var(--line); border-radius:8px; padding:5px 9px; cursor:pointer;}
   /* ---------- Canvas ---------- */
   #gameBox{position:relative; width:768px; max-width:96vw;}
-  canvas{background:#4a7c3a; border:3px solid #0c0c14; border-radius:8px; display:block; width:100%; height:auto; cursor:crosshair;}
+  canvas{background:#4a7c3a; border:3px solid #0c0c14; border-radius:8px; display:block; width:100%; height:auto; cursor:crosshair; touch-action:none;}
   /* ---------- Shop ---------- */
   #shop{display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;}
   .towerBtn{
@@ -253,6 +253,29 @@ let selectedShop, selectedTower, hoverTile;
 let paused, speedMul, shake;
 let bestWave = parseInt(localStorage.getItem('mfd_best_wave') || '0', 10);
 
+// ---------- Hub stats (shared with the games hub page) ----------
+const HUB_KEY = 'sensicode99_game_stats';
+let hubPending = 0; // seconds of live play not yet written out
+function hubWrite(bestVal, bestLabel, addSecs) {
+  try {
+    const all = JSON.parse(localStorage.getItem(HUB_KEY) || '{}');
+    const cur = all['mount-fund-defense'] || { best: 0, bestLabel: '', seconds: 0 };
+    if (typeof bestVal === 'number' && bestVal > cur.best) { cur.best = bestVal; cur.bestLabel = bestLabel; }
+    if (addSecs > 0) cur.seconds += addSecs;
+    all['mount-fund-defense'] = cur;
+    localStorage.setItem(HUB_KEY, JSON.stringify(all));
+  } catch (e) { /* storage blocked — the game plays on regardless */ }
+}
+function hubTick(dt) { // call once per frame while a run is live and unpaused
+  hubPending += dt;
+  if (hubPending >= 5) { const w = Math.floor(hubPending); hubPending -= w; hubWrite(null, null, w); }
+}
+function hubFlush() { // call on game over / pause / pagehide so no playtime is lost
+  if (hubPending >= 1) { const w = Math.floor(hubPending); hubPending -= w; hubWrite(null, null, w); }
+}
+if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', hubFlush);
+if (bestWave > 0) hubWrite(bestWave, 'Wave ' + bestWave, 0); // seed the hub with any existing best
+
 function resetGame() {
   gold = START_GOLD;
   wave = 0;
@@ -308,6 +331,7 @@ function waveCleared() {
   if (wave > bestWave) {
     bestWave = wave;
     localStorage.setItem('mfd_best_wave', String(bestWave));
+    hubWrite(bestWave, 'Wave ' + bestWave, 0);
   }
   if (gold >= MOUNT_COST) { winGame(); return; }
   if (wave >= TOTAL_WAVES) {
@@ -559,6 +583,7 @@ function update(dt) {
 // ---------- Win / Lose ----------
 function winGame() {
   gameState = 'won';
+  hubFlush();
   showEnd('MOUNT ACQUIRED 🐴',
     'Final fund: ' + gold + 'g. After 6 days of walking, Benedict Bananabread finally rides. ' +
     'You survived to Wave ' + wave + ' — the road to Rog\'mar just got a lot shorter.');
@@ -567,6 +592,7 @@ function winGame() {
 function loseGame(why) {
   if (gameState !== 'playing') return;
   gameState = 'lost';
+  hubFlush();
   showEnd('Back to walking. 🚶',
     why + ' You reached Wave ' + wave + ' of ' + TOTAL_WAVES + '. Best wave so far: ' + bestWave + '.');
 }
@@ -732,9 +758,12 @@ function canBuild(c, r) {
 
 canvas.addEventListener('mousemove', ev => { hoverTile = tileFromEvent(ev); });
 canvas.addEventListener('mouseleave', () => { hoverTile = null; });
-canvas.addEventListener('click', ev => {
+// pointerdown (not click) so taps respond instantly on touch screens too.
+// It also sets hoverTile, so a tap shows the tile preview/range like a hover does.
+canvas.addEventListener('pointerdown', ev => {
   if (gameState !== 'playing') return;
-  const { c, r } = tileFromEvent(ev);
+  hoverTile = tileFromEvent(ev);
+  const { c, r } = hoverTile;
   const existing = towerAt(c, r);
   if (selectedShop) {
     if (existing) { selectTower(existing); return; }
@@ -845,6 +874,7 @@ function setMsg(t) { document.getElementById('msg').textContent = t; }
 document.getElementById('waveBtn').onclick = () => startWave();
 document.getElementById('pauseBtn').onclick = ev => {
   paused = !paused;
+  hubFlush();
   ev.target.textContent = paused ? '▶ Resume' : '⏸ Pause';
 };
 document.getElementById('speedBtn').onclick = ev => {
@@ -871,6 +901,7 @@ function frame(ts) {
   const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0);
   lastTs = ts;
   if (gameState === 'playing' && !paused) {
+    hubTick(dt);
     let remaining = dt * speedMul;
     // Step in small slices so 2x speed stays accurate
     while (remaining > 0) {
