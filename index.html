@@ -490,6 +490,436 @@ function trkShowInitials(score, label) {
 }
 if (bestWave > 0) hubWrite(bestWave, 'Wave ' + bestWave, 0); // seed the hub with any existing best
 
+/* ==== AUDIO =============================================================
+   Mount Fund Defense music + SFX: 100% synthesized WebAudio — no audio
+   files. A marching war-drum pulse (96 BPM, D minor) under a dark war-horn
+   pad; the only bright plucks in the game are tied to gold actually being
+   earned. Failure-proof by design: the context is only created on a user
+   gesture, and every entry point is wrapped — if audio is blocked, missing,
+   or broken, the defense plays exactly as it did without it. */
+var AU = (function () {
+  var MUTE_KEY = 'mfd_muted';
+  var ctx = null;        // AudioContext (lazy — first user gesture only)
+  var master = null;     // master gain -> compressor -> destination
+  var musicBus = null;   // war-drum gain (faded in/out with the run)
+  var sfxBus = null;     // effects gain
+  var padFilter = null;  // shared lowpass for the war-horn pad
+  var hornFilter = null; // shared lowpass for horn-call SFX
+  var noiseBuf = null;   // shared 1s white-noise buffer
+  var started = false;   // context successfully created at least once
+  var musicPlaying = false;
+  var schedTimer = null;
+  var step = 0;          // 8th-note position in the 32-step (4-bar) loop
+  var nextStepTime = 0;
+  var lastShoot = -9, lastHit = -9;  // ctx-time throttles for rapid fire
+  var muted = false;
+  try { muted = localStorage.getItem(MUTE_KEY) === '1'; } catch (e) { /* private mode */ }
+
+  var BPM = 96;
+  var STEP_DUR = 60 / BPM / 2;   // one 8th note ≈ 0.313s
+  var MUSIC_LEVEL = 0.8;         // music bus level while a run is live
+  // One chord per bar: Dm — Bb — F — C. A war march, not a bounce:
+  // same tempo as the shore party, a completely different animal.
+  // pad = horn voicing (MIDI); root/fifth = drone notes (MIDI).
+  var BARS = [
+    { pad: [50, 53, 57, 62], root: 38, fifth: 45 },  // Dm — D2 / A2
+    { pad: [53, 58, 62, 65], root: 46, fifth: 53 },  // Bb — Bb2 / F3
+    { pad: [53, 57, 60, 65], root: 41, fifth: 48 },  // F  — F2 / C3
+    { pad: [48, 52, 55, 60], root: 36, fifth: 43 }   // C  — C2 / G2
+  ];
+  function mf(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  function ensureCtx() {
+    if (ctx) {
+      if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+      return true;
+    }
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ctx = new AC();
+      var comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -16; comp.knee.value = 18; comp.ratio.value = 5;
+      comp.attack.value = 0.004; comp.release.value = 0.24;
+      comp.connect(ctx.destination);
+      master = ctx.createGain();
+      master.gain.value = muted ? 0 : 0.9;
+      master.connect(comp);
+      musicBus = ctx.createGain(); musicBus.gain.value = 0.0001; musicBus.connect(master);
+      sfxBus = ctx.createGain(); sfxBus.gain.value = 0.9; sfxBus.connect(master);
+      padFilter = ctx.createBiquadFilter(); padFilter.type = 'lowpass';
+      padFilter.frequency.value = 700; padFilter.Q.value = 0.4; padFilter.connect(musicBus);
+      hornFilter = ctx.createBiquadFilter(); hornFilter.type = 'lowpass';
+      hornFilter.frequency.value = 700; hornFilter.Q.value = 0.4; hornFilter.connect(sfxBus);
+      noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      var d = noiseBuf.getChannelData(0);
+      for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      started = true;
+      return true;
+    } catch (e) { ctx = null; return false; }
+  }
+
+  /* ------------------------- music voices ------------------------- */
+  // War horn: detuned triangle pair + sine body, slow attack, dark filter.
+  function hornPad(midi, t, dur) {
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.034, t + 0.9);
+    g.gain.setValueAtTime(0.034, t + Math.max(0.9, dur - 0.8));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.5);
+    var dets = [-6, 6];
+    for (var i = 0; i < dets.length; i++) {
+      var o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = mf(midi); o.detune.value = dets[i];
+      o.connect(g); o.start(t); o.stop(t + dur + 0.55);
+    }
+    var o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = mf(midi);
+    var g2 = ctx.createGain(); g2.gain.value = 0.5;
+    o2.connect(g2); g2.connect(g);
+    o2.start(t); o2.stop(t + dur + 0.55);
+    g.connect(padFilter);
+  }
+  // Low war tom: a sine that falls like a struck drum skin.
+  function tom(f0, f1, t, peak, dur, dest) {
+    var o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur * 0.7);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(dest || musicBus);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+  // Root drone under the drums — the ground the march walks on.
+  function drone(midi, t, dur, peak) {
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.05);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    var o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = mf(midi);
+    var o2 = ctx.createOscillator(); o2.type = 'triangle'; o2.frequency.value = mf(midi);
+    var g2 = ctx.createGain(); g2.gain.value = 0.3;
+    o.connect(g); o2.connect(g2); g2.connect(g);
+    g.connect(musicBus);
+    o.start(t); o2.start(t);
+    o.stop(t + dur + 0.05); o2.stop(t + dur + 0.05);
+  }
+
+  /* ------------------------- music scheduler ------------------------- */
+  function scheduleStep(s, t) {
+    var bar = BARS[Math.floor(s / 8) % 4];
+    var inBar = s % 8;
+    if (inBar === 0) {
+      for (var i = 0; i < bar.pad.length; i++) hornPad(bar.pad[i], t, STEP_DUR * 8);
+      drone(bar.root, t, STEP_DUR * 7.5, 0.11);
+      tom(110, 48, t, 0.30, 0.36);            // the big drum on beat 1
+    }
+    if (inBar === 2) tom(140, 62, t, 0.20, 0.26);
+    if (inBar === 4) { tom(130, 58, t, 0.22, 0.28); drone(bar.fifth, t, STEP_DUR * 3, 0.05); }
+    if (inBar === 6) tom(150, 66, t, 0.18, 0.24);
+    if (inBar === 7) tom(175, 78, t, 0.12, 0.16);  // pickup into the next bar
+    // No pluck accents in the loop — brightness is earned, not scheduled:
+    // coin sparkle only fires when gold actually changes hands (see SFX).
+  }
+  function tick() {
+    if (!ctx) return;
+    if (!musicPlaying || ctx.state !== 'running') {
+      // stay parked just ahead of the clock so resume never bursts
+      nextStepTime = Math.max(nextStepTime, ctx.currentTime + 0.06);
+      return;
+    }
+    if (nextStepTime < ctx.currentTime - 0.1) nextStepTime = ctx.currentTime + 0.05;
+    while (nextStepTime < ctx.currentTime + 0.18) {
+      try { scheduleStep(step, nextStepTime); } catch (e) { /* skip a step, keep marching */ }
+      nextStepTime += STEP_DUR;
+      step = (step + 1) % 32;
+    }
+  }
+  function startMusic() {
+    if (!ensureCtx()) return;
+    musicPlaying = true;
+    try {
+      musicBus.gain.cancelScheduledValues(ctx.currentTime);
+      musicBus.gain.setTargetAtTime(MUSIC_LEVEL, ctx.currentTime, 0.5);
+    } catch (e) {}
+    if (!schedTimer) {
+      step = 0;
+      nextStepTime = ctx.currentTime + 0.08;
+      schedTimer = setInterval(tick, 90);
+    }
+  }
+  function stopMusic() {
+    musicPlaying = false;
+    if (ctx && musicBus) {
+      try { musicBus.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.22); } catch (e) {}
+    }
+  }
+
+  /* ------------------------- sfx voices ------------------------- */
+  function blip(midi, t, peak, dur, detune) {
+    var o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = mf(midi);
+    if (detune) o.detune.value = detune;
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(sfxBus);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+  function noiseHit(t, freq, q, peak, dur, type) {
+    var src = ctx.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    src.playbackRate.value = 0.9 + Math.random() * 0.2;
+    var f = ctx.createBiquadFilter(); f.type = type || 'bandpass'; f.frequency.value = freq; f.Q.value = q;
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f); f.connect(g); g.connect(sfxBus);
+    src.start(t, Math.random() * 0.5); src.stop(t + dur + 0.05);
+  }
+  function drop(f0, f1, t, peak, dur, type) {
+    var o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur * 0.8);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(sfxBus);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+  // A single horn-call note on the SFX bus (wave calls, fanfares).
+  function hornNote(midi, t, peak, dur) {
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.05);
+    g.gain.setValueAtTime(peak, t + Math.max(0.05, dur - 0.12));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    var dets = [-6, 6];
+    for (var i = 0; i < dets.length; i++) {
+      var o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = mf(midi); o.detune.value = dets[i];
+      o.connect(g); o.start(t); o.stop(t + dur + 0.05);
+    }
+    var o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = mf(midi);
+    var g2 = ctx.createGain(); g2.gain.value = 0.5;
+    o2.connect(g2); g2.connect(g);
+    o2.start(t); o2.stop(t + dur + 0.05);
+    g.connect(hornFilter);
+  }
+  function coinArp(t, base) {
+    var notes = [83, 88, 91];  // B5 E6 G6 — the sound of gold changing hands
+    for (var i = 0; i < notes.length; i++) {
+      blip(notes[i] + (base || 0), t + i * 0.04, 0.07, 0.30, 0);
+      blip(notes[i] + (base || 0), t + i * 0.04, 0.03, 0.30, 7);
+    }
+  }
+  function sShoot(type) {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    if (t - lastShoot < 0.04) return;  // a wall of towers shouldn't be a wall of noise
+    lastShoot = t;
+    var v = 0.94 + Math.random() * 0.12;  // pitch wobble so no two shots are identical
+    if (type === 'frost') {
+      drop(1350 * v, 520 * v, t, 0.10, 0.11, 'sine');
+      noiseHit(t, 6000, 0.7, 0.05, 0.06, 'highpass');
+    } else if (type === 'cannon') {
+      drop(150 * v, 46, t, 0.32, 0.28, 'sine');
+      noiseHit(t, 500, 0.6, 0.18, 0.22, 'lowpass');
+    } else if (type === 'bolt') {
+      var o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(880 * v, t);
+      o.frequency.exponentialRampToValueAtTime(180, t + 0.08);
+      f.type = 'lowpass'; f.frequency.value = 1600;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.11, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+      o.connect(f); f.connect(g); g.connect(sfxBus);
+      o.start(t); o.stop(t + 0.12);
+      noiseHit(t, 2400, 1.0, 0.07, 0.05, 'bandpass');
+    } else {  // arrow — the default thock
+      drop(320 * v, 150 * v, t, 0.15, 0.07, 'sine');
+      noiseHit(t, 1000, 0.9, 0.09, 0.05, 'bandpass');
+    }
+  }
+  function sHit() {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    if (t - lastHit < 0.035) return;
+    lastHit = t;
+    drop(150, 72, t, 0.10, 0.055, 'sine');
+  }
+  function sDie(reward) {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    drop(480, 170, t, 0.13, 0.16, 'triangle');
+    if (reward > 0) {  // the coin clink rides the death — gold was earned
+      blip(88, t + 0.03, 0.055, 0.22, 0);
+      blip(95, t + 0.075, 0.045, 0.26, 0);
+    }
+  }
+  function sCoin() {
+    if (!ensureCtx()) return;
+    coinArp(ctx.currentTime, 0);
+  }
+  function sPlace() {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    // wooden thunk
+    drop(210, 78, t, 0.28, 0.12, 'sine');
+    noiseHit(t, 700, 0.6, 0.15, 0.08, 'lowpass');
+    // rope creak — a slow bandpass sweep settling under the strain
+    var src = ctx.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    var f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 6;
+    f.frequency.setValueAtTime(380, t + 0.03);
+    f.frequency.exponentialRampToValueAtTime(880, t + 0.16);
+    f.frequency.exponentialRampToValueAtTime(520, t + 0.23);
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.04, t + 0.1);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.24);
+    src.connect(f); f.connect(g); g.connect(sfxBus);
+    src.start(t + 0.03, Math.random() * 0.5); src.stop(t + 0.28);
+  }
+  function sWaveStart() {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    hornNote(57, t, 0.15, 0.30);         // A3 — the call
+    hornNote(62, t + 0.17, 0.16, 0.42);  // D4 — the answer
+    tom(110, 48, t, 0.25, 0.3, sfxBus);
+  }
+  function sWaveClear() {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    hornNote(62, t, 0.14, 0.26);
+    hornNote(65, t + 0.09, 0.14, 0.26);
+    hornNote(69, t + 0.18, 0.15, 0.4);
+    coinArp(t + 0.12, 0);
+  }
+  function sLeak() {
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime;
+    // low alarm — two detuned triangles sagging together
+    drop(116, 82, t, 0.13, 0.3, 'triangle');
+    drop(110, 78, t, 0.13, 0.3, 'triangle');
+    // the fund clatters as gold is grabbed out of it
+    noiseHit(t + 0.02, 900, 0.6, 0.13, 0.09, 'lowpass');
+    noiseHit(t + 0.07, 750, 0.6, 0.09, 0.08, 'lowpass');
+    noiseHit(t + 0.13, 600, 0.6, 0.06, 0.07, 'lowpass');
+    blip(76 - Math.floor(Math.random() * 3), t + 0.04, 0.04, 0.12, 0);
+    blip(79 - Math.floor(Math.random() * 3), t + 0.1, 0.03, 0.12, 0);
+  }
+  function stingNote(midi, t) {
+    var o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'triangle'; o.frequency.value = mf(midi);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.16, t + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+    o.connect(g); g.connect(sfxBus);
+    o.start(t); o.stop(t + 0.6);
+  }
+  function sGameOver() {
+    stopMusic();
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime + 0.05;
+    tom(100, 42, t, 0.3, 0.4, sfxBus);   // the drums die with the fund
+    stingNote(45, t + 0.05);             // A2
+    stingNote(38, t + 0.38);             // D2 — home, and empty
+  }
+  function sVictory() {
+    stopMusic();
+    if (!ensureCtx()) return;
+    var t = ctx.currentTime + 0.05;
+    var fan = [62, 65, 69, 74];          // D4 F4 A4 D5 — the climb
+    for (var i = 0; i < fan.length; i++) hornNote(fan[i], t + i * 0.11, 0.16, 0.34);
+    var land = t + 0.48;
+    for (var j = 0; j < fan.length; j++) hornNote(fan[j], land, 0.13, 0.9);
+    tom(110, 48, land, 0.28, 0.36, sfxBus);
+    tom(140, 62, land + 0.16, 0.2, 0.26, sfxBus);
+    coinArp(land + 0.05, 0);
+    coinArp(land + 0.3, 12);
+  }
+  function sClick() {
+    if (!ensureCtx()) return;
+    blip(79, ctx.currentTime, 0.06, 0.04, 0);  // G5 tick
+  }
+
+  /* ------------------------- mute: button + M key ------------------------- */
+  var muteBtn = null;
+  function paintBtn() { if (muteBtn) muteBtn.textContent = muted ? '🔇' : '🔊'; }
+  function setMuted(m) {
+    muted = !!m;
+    try { localStorage.setItem(MUTE_KEY, muted ? '1' : '0'); } catch (e) {}
+    if (ctx && master) {
+      try { master.gain.setTargetAtTime(muted ? 0 : 0.9, ctx.currentTime, 0.03); } catch (e) {}
+    }
+    paintBtn();
+  }
+  function toggleMute() {
+    setMuted(!muted);
+    if (!muted) sClick();  // a little tick to confirm the sound is back
+  }
+  try {
+    var wrap = document.getElementById('wrap');
+    if (wrap) {
+      if (!wrap.style.position) wrap.style.position = 'relative';
+      muteBtn = document.createElement('button');
+      muteBtn.type = 'button';
+      muteBtn.title = 'Toggle sound (M)';
+      muteBtn.setAttribute('aria-label', 'Toggle sound');
+      muteBtn.setAttribute('style', 'position:absolute;right:10px;bottom:10px;z-index:60;width:42px;height:42px;border-radius:50%;border:1px solid #3d3d5c;background:rgba(20,20,31,.88);font-size:19px;line-height:1;cursor:pointer;color:#fff;padding:0;');
+      muteBtn.addEventListener('click', function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        toggleMute();
+      });
+      wrap.appendChild(muteBtn);
+      paintBtn();
+    }
+  } catch (e) { /* no button, no problem */ }
+  try {
+    window.addEventListener('keydown', function (ev) {
+      if (!ev || ev.code !== 'KeyM') return;
+      var tg = ev.target;
+      if (tg && (tg.tagName === 'INPUT' || tg.tagName === 'TEXTAREA')) return;
+      toggleMute();
+    });
+  } catch (e) { /* M key is a bonus, not a dependency */ }
+  // keep the march in the camp: hush everything while the tab is hidden
+  try {
+    document.addEventListener('visibilitychange', function () {
+      try {
+        if (!ctx) return;
+        if (document.hidden) { if (ctx.state === 'running') ctx.suspend(); }
+        else if (started && ctx.state === 'suspended') ctx.resume();
+      } catch (e) {}
+    });
+  } catch (e) { /* visibility handling is a bonus too */ }
+
+  return {
+    start: function () { try { startMusic(); } catch (e) {} },
+    shoot: function (type) { try { sShoot(type); } catch (e) {} },
+    hit: function () { try { sHit(); } catch (e) {} },
+    die: function (reward) { try { sDie(reward); } catch (e) {} },
+    coin: function () { try { sCoin(); } catch (e) {} },
+    place: function () { try { sPlace(); } catch (e) {} },
+    waveStart: function () { try { sWaveStart(); } catch (e) {} },
+    waveClear: function () { try { sWaveClear(); } catch (e) {} },
+    leak: function () { try { sLeak(); } catch (e) {} },
+    gameOver: function () { try { sGameOver(); } catch (e) {} },
+    victory: function () { try { sVictory(); } catch (e) {} },
+    click: function () { try { sClick(); } catch (e) {} },
+    hush: function () { try { stopMusic(); } catch (e) {} },
+    resume: function () {
+      try {
+        if (typeof gameState !== 'undefined' && gameState === 'playing' &&
+            typeof paused !== 'undefined' && !paused) startMusic();
+      } catch (e) {}
+    }
+  };
+})();
+/* Test-only: expose AU to the stub harness. Invisible in the browser. */
+try { if (typeof module !== 'undefined' && module.exports) module.exports.AU = AU; } catch (e) {}
+
 function resetGame() {
   gold = START_GOLD;
   trkPlay(); trkRunWave = 0;
@@ -504,6 +934,7 @@ function resetGame() {
   document.getElementById('speedBtn').textContent = 'Speed: 1×';
   setMsg('Build some towers, then start Wave 1. Every tower is paid from the mount fund!');
   refreshShop(); updateSelPanel(); updateHUD();
+  AU.start();
 }
 
 // ---------- Waves ----------
@@ -536,6 +967,7 @@ function startWave() {
   spawnQueue = buildWave(wave);
   spawnTimer = 0.5;
   waveActive = true;
+  AU.waveStart();
   if (wave === 15) setMsg('⚠️ THE TOLL COLLECTOR IS COMING. He takes 25g a hit at the pile — burn him down!');
   else setMsg('Wave ' + wave + ' on the road!');
   updateHUD();
@@ -555,6 +987,7 @@ function waveCleared() {
              'g. Too many towers, too much walking left to do.');
     return;
   }
+  AU.waveClear();
   setMsg('Wave ' + wave + ' cleared! Fund: ' + gold + 'g / ' + MOUNT_COST + 'g. Build, upgrade, or start the next wave.');
   if (document.getElementById('autoChk').checked) autoTimer = 3;
 }
@@ -624,6 +1057,7 @@ function moveEnemies(dt, now) {
 }
 
 function stealGold(amount, x, y) {
+  AU.leak();
   gold -= amount;
   addFloater('-' + amount + 'g', x, y, '#ff7b72');
   burst(PILE.x, PILE.y, '#e5534b', 8);
@@ -639,6 +1073,7 @@ function damageEnemy(e, dmg) {
   e.hp -= dmg;
   if (e.hp <= 0) {
     e.dead = true;
+    AU.die(e.reward);
     gold += e.reward;
     addFloater('+' + e.reward + 'g', e.x, e.y - 16, '#f5c542');
     burst(e.x, e.y, '#ffd75e', 7);
@@ -648,6 +1083,8 @@ function damageEnemy(e, dmg) {
       addFloater('MOUNT MONEY! Survive the wave!', W / 2, 60, '#7ac74f');
     }
     updateHUD();
+  } else {
+    AU.hit();
   }
 }
 
@@ -680,6 +1117,7 @@ function towersFire(dt, now) {
     tw.target = target;
     if (!target || tw.cool > 0) continue;
     tw.cool = 1 / st.rate;
+    AU.shoot(tw.type);
     if (tw.type === 'bolt') {
       fireLightning(tw, st, target);
     } else {
@@ -801,6 +1239,7 @@ function winGame() {
   gameState = 'won';
   hubFlush();
   trkGameOver(trkRunWave, 'Wave ' + trkRunWave);
+  AU.victory();
   showEnd('MOUNT ACQUIRED 🐴',
     'Final fund: ' + gold + 'g. After 6 days of walking, Benedict Bananabread finally rides. ' +
     'You survived to Wave ' + wave + ' — the road to Rog\'mar just got a lot shorter.');
@@ -811,6 +1250,7 @@ function loseGame(why) {
   gameState = 'lost';
   hubFlush();
   trkGameOver(trkRunWave, 'Wave ' + trkRunWave);
+  AU.gameOver();
   showEnd('Back to walking. 🚶',
     why + ' You reached Wave ' + wave + ' of ' + TOTAL_WAVES + '. Best wave so far: ' + bestWave + '.');
 }
@@ -991,6 +1431,7 @@ canvas.addEventListener('pointerdown', ev => {
     gold -= def.cost;
     const tw = { type: selectedShop, level: 1, c, r, x: (c + 0.5) * TILE, y: (r + 0.5) * TILE, cool: 0, invested: def.cost, target: null };
     towers.push(tw);
+    AU.place();
     burst(tw.x, tw.y, '#d8d8c8', 8);
     setMsg(def.name + ' built for ' + def.cost + 'g. The mount waits a little longer…');
     if (gold < def.cost) selectedShop = null;
@@ -1027,6 +1468,7 @@ function updateSelPanel() {
     upBtn.disabled = gold < cost;
     upBtn.onclick = () => {
       if (gold < cost || tw.level >= 3) return;
+      AU.click();
       gold -= cost; tw.invested += cost; tw.level++;
       burst(tw.x, tw.y, '#f5c542', 10);
       setMsg(def.name + ' upgraded to Lv' + tw.level + '!');
@@ -1042,6 +1484,7 @@ function updateSelPanel() {
   sellBtn.textContent = '💰 Sell — +' + sellVal + 'g back';
   sellBtn.onclick = () => {
     gold += sellVal;
+    AU.coin();
     towers = towers.filter(t => t !== tw);
     setMsg(def.name + ' sold for ' + sellVal + 'g. The fund thanks you.');
     selectTower(null); updateHUD();
@@ -1062,6 +1505,7 @@ function refreshShop() {
                     '<span class="tcost">' + def.cost + 'g</span>' +
                     '<span class="tdesc">' + def.desc + '</span>';
     btn.onclick = () => {
+      AU.click();
       selectedShop = selectedShop === key ? null : key;
       if (selectedShop) selectedTower = null;
       refreshShop(); updateSelPanel();
@@ -1094,17 +1538,21 @@ document.getElementById('pauseBtn').onclick = ev => {
   paused = !paused;
   hubFlush();
   ev.target.textContent = paused ? '▶ Resume' : '⏸ Pause';
+  if (paused) AU.hush(); else { AU.click(); AU.resume(); }
 };
 document.getElementById('speedBtn').onclick = ev => {
+  AU.click();
   speedMul = speedMul === 1 ? 2 : 1;
   ev.target.textContent = 'Speed: ' + speedMul + '×';
 };
-document.getElementById('closeSelBtn').onclick = () => selectTower(null);
+document.getElementById('closeSelBtn').onclick = () => { AU.click(); selectTower(null); };
 document.getElementById('startBtn').onclick = () => {
+  AU.click();
   document.getElementById('startScreen').classList.add('hidden');
   resetGame();
 };
 document.getElementById('againBtn').onclick = () => {
+  AU.click();
   document.getElementById('endScreen').classList.add('hidden');
   document.getElementById('rider').classList.remove('riding');
   resetGame();
