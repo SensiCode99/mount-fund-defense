@@ -25,6 +25,20 @@ So every tower is a decision: defend the fund, or delay the mount?
 
 **Towers:** Arrow Hut (cheap and fast) · Frost Totem (slows everything near it) · Cannon Cart (splash damage) · Lightning Rod (chains to multiple targets)
 
+## Controls
+
+Played entirely with the mouse or touch — the only keyboard key is **M**.
+
+| Action | Desktop | Mobile |
+|---|---|---|
+| Build a tower | Click a tower in the shop, then click a grass tile | Tap a tower in the shop, then tap a grass tile |
+| Select a placed tower | Click it | Tap it |
+| Upgrade / sell selected tower | Click the panel buttons | Tap the panel buttons |
+| Start the next wave | Click the wave button | Tap the wave button |
+| Game speed (1× / faster) | Click the Speed button | Tap the Speed button |
+| Pause | Pause button | Pause button |
+| Mute | M | 🔊 button |
+
 ## Tech
 
 One single `index.html` file. Vanilla JavaScript + canvas. No libraries, no build step, no assets — all art is emoji and canvas shapes. Open the file in any browser and it runs.
