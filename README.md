@@ -1,3 +1,7 @@
+![Mount Fund Defense](assets/banner.svg)
+
+**▶ [Play free](https://games.sensicode99.com/mount-fund-defense/)** · 📱 Mobile ready · [MIT License](LICENSE) · [All SensiCode99 games](https://games.sensicode99.com)
+
 # Mount Fund Defense
 
 A tiny browser tower defense about the most painful grind in gaming: **saving 100 gold for a mount.**
