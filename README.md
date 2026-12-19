@@ -6,8 +6,6 @@
 
 A tiny browser tower defense about the most painful grind in gaming: **saving 100 gold for a mount.**
 
-**Play it here:** https://sensicode99.github.io/mount-fund-defense/
-
 ## The twist
 
 There is only ONE gold pile, and it's your mount fund.
