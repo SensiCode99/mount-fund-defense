@@ -168,7 +168,7 @@
     <button class="hbtn" id="waveBtn">▶ Start Wave 1</button>
     <button class="hbtn" id="pauseBtn">⏸ Pause</button>
     <button class="hbtn" id="speedBtn">Speed: 1×</button>
-    <label class="chk"><input type="checkbox" id="autoChk"> Auto-start waves</label>
+    <label class="chk"><input type="checkbox" id="autoChk" checked> Auto-start waves</label>
   </div>
 
   <div id="gameBox">
@@ -310,6 +310,7 @@ const ENEMIES = {
   boss:    { name: 'The Toll Collector', emoji: '🧌', hp: 1700, speed: 0.42, reward: 60, steal: 25, size: 46 }
 };
 const TOTAL_WAVES = 15;
+const AUTO_START_DELAY = 5;   // seconds between a cleared wave and the next one auto-starting
 const MOUNT_COST = 100;
 const START_GOLD = 30;
 
@@ -929,7 +930,7 @@ function resetGame() {
   spawnQueue = []; spawnTimer = 0; waveActive = false; autoTimer = 0; announcedFull = false;
   selectedShop = null; selectedTower = null; hoverTile = null;
   paused = false; speedMul = 1; shake = 0;
-  document.getElementById('autoChk').checked = false;
+  document.getElementById('autoChk').checked = true;
   document.getElementById('pauseBtn').textContent = '⏸ Pause';
   document.getElementById('speedBtn').textContent = 'Speed: 1×';
   setMsg('Build some towers, then start Wave 1. Every tower is paid from the mount fund!');
@@ -963,6 +964,7 @@ function hpScale(n) { return 1 + (n - 1) * 0.22; }
 
 function startWave() {
   if (gameState !== 'playing' || waveActive || wave >= TOTAL_WAVES) return;
+  autoTimer = 0;   // a manual start (or the countdown firing) cancels any pending countdown
   wave++;
   spawnQueue = buildWave(wave);
   spawnTimer = 0.5;
@@ -988,8 +990,12 @@ function waveCleared() {
     return;
   }
   AU.waveClear();
-  setMsg('Wave ' + wave + ' cleared! Fund: ' + gold + 'g / ' + MOUNT_COST + 'g. Build, upgrade, or start the next wave.');
-  if (document.getElementById('autoChk').checked) autoTimer = 3;
+  if (document.getElementById('autoChk').checked) {
+    autoTimer = AUTO_START_DELAY;
+    setMsg('Wave ' + wave + ' cleared! Fund: ' + gold + 'g / ' + MOUNT_COST + 'g. Wave ' + (wave + 1) + ' starts in ' + AUTO_START_DELAY + '…');
+  } else {
+    setMsg('Wave ' + wave + ' cleared! Fund: ' + gold + 'g / ' + MOUNT_COST + 'g. Build, upgrade, or start the next wave.');
+  }
 }
 
 // ---------- Enemies ----------
@@ -1527,6 +1533,7 @@ function updateHUD() {
   if (gameState !== 'playing') wb.textContent = '—';
   else if (waveActive) wb.textContent = '⚔️ Wave ' + wave + '…';
   else if (wave >= TOTAL_WAVES) wb.textContent = 'Final wave done';
+  else if (autoTimer > 0) wb.textContent = '▶ Wave ' + (wave + 1) + ' in ' + Math.ceil(autoTimer) + '…';
   else wb.textContent = '▶ Start Wave ' + (wave + 1);
   wb.disabled = gameState !== 'playing' || waveActive || wave >= TOTAL_WAVES;
 }
